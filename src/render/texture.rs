@@ -101,6 +101,24 @@ impl Assets {
         self.cache_bytes = 0;
     }
 
+    /// `UseSkinSprites`：若皮肤目录存在对应动画帧（`{stem}0`, `{stem}1`, ...），
+    /// 返回连续帧数（lazer `DrawableStoryboardAnimation.skinSourceChanged` 会忽略 `.osb` 帧数）。
+    pub fn skin_animation_frame_count(&self, logical: &str) -> Option<usize> {
+        if self.skin_files.is_empty() {
+            return None;
+        }
+        let norm = normalize_path(logical).to_lowercase();
+        let stem = match norm.rfind('.') {
+            Some(i) if !norm[i + 1..].contains('/') => &norm[..i],
+            _ => norm.as_str(),
+        };
+        let mut count = 0usize;
+        while self.skin_files.contains_key(&format!("{stem}{count}")) {
+            count += 1;
+        }
+        (count > 0).then_some(count)
+    }
+
     pub fn set_cache_budget(&mut self, bytes: usize) {
         self.max_cache_bytes = bytes;
     }
@@ -185,7 +203,9 @@ impl Assets {
                 _ => lower.as_str(),
             };
             if let Some(path) = self.skin_files.get(stem) {
-                return decode(path);
+                if let Some(img) = decode(path) {
+                    return Some(img);
+                }
             }
         }
 

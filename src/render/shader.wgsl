@@ -33,13 +33,11 @@ fn vs(v: VertexIn) -> VertexOut {
     let s = sin(v.rotation);
     let dr = vec2<f32>(d.x * c - d.y * s, d.x * s + d.y * c);
     let world = v.pos + dr;
-    // flip 语义(lazer DrawableStoryboardSprite: DrawScale 取负 + AdjustOrigin
-    // 把 origin 翻到对侧边缘)——两者抵消:四边形保持原位不动,仅纹理在
-    // 矩形内整幅镜像。因此几何不镜像、UV 按轴整幅镜像。若几何也镜像,
-    // 精灵会跳到 origin 另一侧(My Love 黑幕面板"位置错误"的根因);若 UV
-    // 绕 anchor 镜像,边缘锚点(TopCentre 等)UV 越界 [1,2] 被钳到边缘,
-    // 整张精灵塌成一条拉伸的边缘纹素(实心色块,柔边全失)。
-    var uv = px / v.size;
+    // 几何与 UV 对齐 osu-framework `DrawInfo.ApplyTransform` + `StoryboardExtensions.AdjustOrigin`：
+    // `size` 携带 `DrawScale` 符号，`anchor` 已按 `flip ^ (vec_scale < 0)` 调整，
+    // 使得负缩放与 FlipH/FlipV 均围绕对应边/中心原地镜像贴图；UV 直接取 `v.corner`，
+    // 既避免 `0/0` 产生 NaN，又可保留 `v.flip` 兼容外部直接构造 `GpuInstance` 的宿主。
+    var uv = v.corner;
     uv = mix(uv, 1.0 - uv, v.flip);
     var out: VertexOut;
     out.position = globals.mvp * vec4<f32>(world, 0.0, 1.0);

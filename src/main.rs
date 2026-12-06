@@ -155,7 +155,7 @@ fn main() -> ExitCode {
 fn run(args: Args) -> Result<()> {
     let fail = if args.fail { FailState::Fail } else { FailState::Pass };
 
-    let (mut sb, mut assets) = if args.demo || args.path.is_none() {
+    let (sb, mut assets) = if args.demo || args.path.is_none() {
         if args.path.is_none() && !args.demo {
             println!("未指定文件，使用内置 demo（--demo 可显式指定；-h 查看帮助）");
         }
@@ -181,9 +181,6 @@ fn run(args: Args) -> Result<()> {
         }
         (sb, assets)
     };
-    if sb.widescreen.is_none() {
-        sb.widescreen = Some(true);
-    }
     if let Some(ws) = sb.widescreen {
         println!("宽屏 storyboard: {}", if ws { "是" } else { "否（4:3 加黑边）" });
     }
@@ -206,7 +203,7 @@ fn run(args: Args) -> Result<()> {
         let mut by_tex: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for e in &compiled.elements {
             if let Some(st) = e.state_at(ms) {
-                if st.alpha <= 0.002 {
+                if st.alpha <= 0.0001 {
                     continue;
                 }
                 by_tex.entry(e.path.clone()).or_default().push(format!(

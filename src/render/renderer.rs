@@ -674,13 +674,14 @@ impl Renderer {
                 pass.draw_indexed(0..6, 0, 0..1);
                 i = 1;
             }
-            // 非宽屏故事板容器遮罩(lazer StoryboardLayer.Masking):精灵
-            // 一律裁剪到居中的 640×480 容器,容器外的屏幕区域保持透明,
-            // 由宿主透出谱面背景。清除四边形在遮罩之前执行(整槽清透)。
-            if !widescreen {
-                let (vx, vy, vw, vh) =
-                    subrect.map_or((0, 0, width, height), |(x, y, w, h)| (x, y, w, h));
-                let (mx, my, mw, mh) = container_mask_rect(vx, vy, vw, vh);
+            // 故事板容器遮罩(lazer `DrawableStoryboardLayer.Masking = true`):
+            // 非宽屏固定 4:3(640×480),宽屏固定 16:9(853.33×480),均居中;
+            // 目标视口更宽时(如 16:9 播 4:3,或 21:9 播 16:9)用 scissor 裁剪到容器,
+            // 容器外的屏幕区域保持透明。清除四边形在遮罩之前执行(整槽清透)。
+            let (vx, vy, vw, vh) =
+                subrect.map_or((0, 0, width, height), |(x, y, w, h)| (x, y, w, h));
+            let (mx, my, mw, mh) = container_mask_rect(vx, vy, vw, vh, widescreen);
+            if mw < vw && mw > 0 && mh > 0 {
                 pass.set_scissor_rect(mx, my, mw, mh);
             }
             // 连续同纹理 + 同混合模式的 draw 合并为一次实例化绘制:
@@ -796,14 +797,14 @@ fn ortho_640x480(width: u32, height: u32) -> [f32; 16] {
     ]
 }
 
-/// 非宽屏故事板的容器遮罩(中央 4:3)在视口内的像素矩形。lazer
-/// `StoryboardLayer.Masking = true`:精灵一律裁剪到容器内(宽屏容器
-/// 853×480、非宽屏 640×480,均居中;前者在 16:9 视口下恰好全覆盖,
-/// 故只需对非宽屏裁剪)。返回 (x, y, w, h)。
-fn container_mask_rect(vx: u32, vy: u32, vw: u32, vh: u32) -> (u32, u32, u32, u32) {
+/// 故事板容器遮罩在视口内的像素矩形。lazer `StoryboardLayer.Masking = true`:
+/// 宽屏容器 16:9(853.33×480)、非宽屏 4:3(640×480),均居中。返回 (x, y, w, h)。
+fn container_mask_rect(vx: u32, vy: u32, vw: u32, vh: u32, widescreen: bool) -> (u32, u32, u32, u32) {
     let aspect = vw as f32 / vh.max(1) as f32;
-    let frac = (4.0 / 3.0 / aspect).min(1.0);
-    let mw = (vw as f32 * frac).floor() as u32;
+    let target_aspect = if widescreen { 16.0 / 9.0 } else { 4.0 / 3.0 };
+    let frac = (target_aspect / aspect).min(1.0);
+    let min_w = if vw > 0 { 1.0 } else { 0.0 };
+    let mw = (vw as f32 * frac).floor().clamp(min_w, vw as f32) as u32;
     let mx = vx + (vw - mw) / 2;
     (mx, vy, mw, vh)
 }
@@ -819,9 +820,6 @@ pub fn build_draws(
     build_draws_filtered(renderer, assets, sb, t, fail, 1.0, |_| true)
 }
 
-/// [`build_draws`] 的层过滤版本:嵌入宿主把 storyboard 拆到游戏画面上下
-/// 两侧时用(osu! 层序:Background/Fail/Pass 在游戏区之下,Foreground/
-/// Overlay 在其上)。`include` 对每个元素的层返回是否参与本次求值。
 /// 预取 storyboard 贴图:按元素起播时刻排序,把引用的贴图(动画展开
 /// 全部帧)解码并上传,直到 GPU 预算或 `deadline`。惰性加载下"整批
 /// 贴图首次可见"的那一帧要同步走完数百次解码+上传——帧动画式 SB
@@ -840,8 +838,11 @@ pub fn prefetch_textures(
         match &el.animation {
             None => wanted.push((el.start, normalize_path(&el.path))),
             Some(a) => {
-                for i in 0..a.frame_count.max(1) {
-                    wanted.push((el.start, normalize_path(&frame_path(&el.path, i as usize))));
+                let count = assets
+                    .skin_animation_frame_count(&el.path)
+                    .unwrap_or(a.frame_count.max(1) as usize);
+                for i in 0..count {
+                    wanted.push((el.start, normalize_path(&frame_path(&el.path, i))));
                 }
             }
         }
@@ -872,8 +873,8 @@ pub fn prefetch_textures(
 }
 
 /// [`build_draws`] 的层过滤版本:嵌入宿主把 storyboard 拆到游戏画面上下
-/// 两侧时用(osu! 层序:Background/Fail/Pass 在游戏区之下,Foreground/
-/// Overlay 在其上)。`include` 对每个元素的层返回是否参与本次求值。
+/// 两侧时用(osu! 层序:Video/Background/Fail/Pass/Foreground 在游戏区之下,
+/// 仅 Overlay 在其上)。`include` 对每个元素的层返回是否参与本次求值。
 pub fn build_draws_filtered(
     renderer: &mut Renderer,
     assets: &mut Assets,
@@ -895,12 +896,25 @@ pub fn build_draws_filtered(
             continue;
         }
         let Some(st) = el.state_at(t) else { continue };
-        if st.alpha <= 0.002 {
+        // 对齐 osu-framework `Drawable.visibility_cutoff = 0.0001f`
+        if st.alpha <= 0.0001 {
+            continue;
+        }
+        // 对齐 lazer `DrawableStoryboardSprite.DrawScale` 与 `Drawable.IsPresent`
+        let draw_scale_x = (if st.flip_h { -st.scale } else { st.scale }) * st.vec_scale_x;
+        let draw_scale_y = (if st.flip_v { -st.scale } else { st.scale }) * st.vec_scale_y;
+        if draw_scale_x == 0.0 || draw_scale_y == 0.0 || !st.x.is_finite() || !st.y.is_finite() {
             continue;
         }
         let logical = match &el.animation {
             None => el.path.clone(),
-            Some(_) => frame_path(&el.path, el.frame_at(t)),
+            Some(_) => {
+                let frame = match assets.skin_animation_frame_count(&el.path) {
+                    Some(skin_frames) => el.frame_at_with_count(t, skin_frames),
+                    None => el.frame_at(t),
+                };
+                frame_path(&el.path, frame)
+            }
         };
         let key = normalize_path(&logical);
         if renderer.texture(&key).is_none() {
@@ -919,28 +933,38 @@ pub fn build_draws_filtered(
         }
         let Some(slot) = renderer.texture(&key) else { continue };
         let [tw, th] = slot.size;
-        // 暗度统一生效:lazer 的 Overlay 层虽被代理到物件上方,但其
-        // 绘制继承 dimContent 的 FadeColour(Gray(1-dim)),同样衰减。
-        let dim = dim;
+        let (pos, size, anchor, rotation) = if el.always_visible {
+            // 独立播放器保留的旧版背景行：对齐 lazer `Background`（Anchor/Origin 居中 + FillMode.Fill 铺满容器）
+            let target_w = if sb.widescreen { OSU_HEIGHT * 16.0 / 9.0 } else { 640.0 };
+            let cover = (target_w / tw.max(1) as f32).max(OSU_HEIGHT / th.max(1) as f32);
+            ([320.0, 240.0], [tw as f32 * cover, th as f32 * cover], [0.5, 0.5], 0.0)
+        } else {
+            let adj_origin = el.origin.adjust(st.vec_scale_x, st.vec_scale_y, st.flip_h, st.flip_v);
+            (
+                [st.x, st.y],
+                [tw as f32 * draw_scale_x, th as f32 * draw_scale_y],
+                adj_origin.anchor(),
+                st.rotation,
+            )
+        };
+        // 暗度在线性 RGB 空间相乘后转回 sRGB（对齐 lazer `UserDimContainer` + `SRGBColour`）
+        let dimmed = crate::osb::timeline::multiply_srgb_gray(st.colour, dim);
         if std::env::var("SB_DEBUG_DRAWS").is_ok() {
             eprintln!(
                 "[sb-draw] {key} pos=({:.0},{:.0}) size=({:.0}x{:.0}) rot={:.2} color=({:.2},{:.2},{:.2},{:.2}) add={} dim={:.2}",
-                st.x, st.y, tw as f32 * st.scale_x, th as f32 * st.scale_y, st.rotation,
-                st.colour[0], st.colour[1], st.colour[2], st.alpha, st.additive, dim
+                pos[0], pos[1], size[0], size[1], rotation,
+                dimmed[0], dimmed[1], dimmed[2], st.alpha, st.additive, dim
             );
         }
-        let mut inst = GpuInstance {
-            pos: [st.x, st.y],
-            size: [tw as f32 * st.scale_x, th as f32 * st.scale_y],
-            anchor: el.origin.anchor(),
-            rotation: st.rotation,
-            color: [st.colour[0], st.colour[1], st.colour[2], st.alpha],
-            flip: [st.flip_h as u32 as f32, st.flip_v as u32 as f32],
+        let inst = GpuInstance {
+            pos,
+            size,
+            anchor,
+            rotation,
+            color: [dimmed[0], dimmed[1], dimmed[2], st.alpha],
+            flip: [0.0, 0.0],
             _pad: [0.0; 3],
         };
-        inst.color[0] *= dim;
-        inst.color[1] *= dim;
-        inst.color[2] *= dim;
         out.push(Draw {
             texture: key,
             additive: st.additive,
@@ -985,13 +1009,105 @@ mod tests {
 
     #[test]
     fn mask_is_central_43_on_widescreen_viewport() {
-        // 16:9 视口:容器占中央 75% 宽
-        let (mx, my, mw, mh) = container_mask_rect(0, 0, 1920, 1080);
+        // 16:9 视口下非宽屏容器占中央 75% 宽
+        let (mx, my, mw, mh) = container_mask_rect(0, 0, 1920, 1080, false);
         assert_eq!((mx, my, mw, mh), (240, 0, 1440, 1080));
         // 4:3 视口:容器铺满,遮罩为全视口
-        assert_eq!(container_mask_rect(0, 0, 1440, 1080), (0, 0, 1440, 1080));
+        assert_eq!(container_mask_rect(0, 0, 1440, 1080, false), (0, 0, 1440, 1080));
         // 带偏移的子矩形
-        let (mx, my, mw, mh) = container_mask_rect(100, 50, 1920, 1080);
+        let (mx, my, mw, mh) = container_mask_rect(100, 50, 1920, 1080, false);
         assert_eq!((mx, my, mw, mh), (340, 50, 1440, 1080));
+        // 21:9 超宽屏视口下宽屏故事板裁剪到中央 16:9
+        let (mx, my, mw, mh) = container_mask_rect(0, 0, 2560, 1080, true);
+        assert_eq!((mx, my, mw, mh), (320, 0, 1920, 1080));
+        // 16:9 视口下宽屏故事板不裁剪
+        assert_eq!(container_mask_rect(0, 0, 1920, 1080, true), (0, 0, 1920, 1080));
+    }
+
+    fn test_renderer() -> Renderer {
+        let ctx = crate::render::gpu::GpuContext::new(None).expect("headless wgpu context");
+        Renderer::new(&ctx.device, &ctx.queue)
+    }
+
+    fn solid_assets(pairs: &[(&str, u32, u32)]) -> Assets {
+        let mut map = HashMap::new();
+        for &(name, w, h) in pairs {
+            map.insert(
+                name.to_string(),
+                RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255])),
+            );
+        }
+        Assets::memory(map)
+    }
+
+    #[test]
+    fn build_draws_scale_flip_zero_and_cutoff() {
+        use crate::osb::parser::parse;
+
+        let sb = parse(
+            "[General]\nWidescreenStoryboard: 1\n[Events]\n\
+             Sprite,Background,TopLeft,\"a.png\",100,50\n \
+             F,0,0,1000,0.0005\n \
+             S,0,0,1000,2\n \
+             V,0,0,1000,-1,1\n\
+             Sprite,Background,Centre,\"a.png\",0,0\n \
+             F,0,0,1000,1\n \
+             S,0,0,1000,0\n",
+        )
+        .unwrap();
+        let compiled = CompiledStoryboard::compile(sb);
+        let mut renderer = test_renderer();
+        let mut assets = solid_assets(&[("a.png", 10, 20)]);
+
+        let draws = build_draws_filtered(&mut renderer, &mut assets, &compiled, 500.0, FailState::Pass, 1.0, |_| true);
+        assert_eq!(draws.len(), 1, "alpha=0.0005(>0.0001)保留，scale=0 跳过");
+        let inst = draws[0].instance;
+        assert_eq!(inst.size, [-20.0, 40.0]);
+        // TopLeft + negative vec_scale_x -> AdjustOrigin 翻到 TopRight [1.0, 0.0]，
+        // corner=(1,0) 映射到 pos=(100,50)，corner=(0,0) 映射到 pos + (-20)*(0-1) = 120
+        assert_eq!(inst.anchor, [1.0, 0.0]);
+        assert_eq!(inst.flip, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn build_draws_dim_linear_space_vs_white() {
+        use crate::osb::parser::parse;
+
+        let sb = parse(
+            "[Events]\n\
+             Sprite,Background,Centre,\"a.png\",320,240\n F,0,0,1000,1\n\
+             Sprite,Background,Centre,\"a.png\",320,240\n F,0,0,1000,1\n C,0,0,1000,255,128,0\n",
+        )
+        .unwrap();
+        let compiled = CompiledStoryboard::compile(sb);
+        let mut renderer = test_renderer();
+        let mut assets = solid_assets(&[("a.png", 4, 4)]);
+
+        let draws = build_draws_filtered(&mut renderer, &mut assets, &compiled, 500.0, FailState::Pass, 0.5, |_| true);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[0].instance.color, [0.5, 0.5, 0.5, 1.0]);
+        // 128/255 ≈ 0.502 在线性空间乘 0.5_sRGB^2.4 后转回 sRGB 约为 0.251，而直接 sRGB 相乘会是 0.251? 0.5^2.4≈0.189, (0.502^2.4*0.189)^(1/2.4)≈0.251；用 255/128 对比可见线性乘法结果
+        let expected_g = crate::osb::timeline::multiply_srgb_gray([1.0, 128.0 / 255.0, 0.0], 0.5)[1];
+        assert!((draws[1].instance.color[1] - expected_g).abs() < 1e-5);
+        assert!((draws[1].instance.color[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn build_draws_legacy_always_visible_bg_fills_container() {
+        use crate::osb::parser::parse;
+
+        let sb = parse("[General]\nWidescreenStoryboard: 1\n[Events]\n0,0,\"bg.jpg\",0,0\n").unwrap();
+        let compiled = CompiledStoryboard::compile(sb);
+        let mut renderer = test_renderer();
+        let mut assets = solid_assets(&[("bg.jpg", 1920, 1080)]);
+
+        let draws = build_draws(&mut renderer, &mut assets, &compiled, 100.0, FailState::Pass);
+        assert_eq!(draws.len(), 1);
+        let inst = draws[0].instance;
+        assert_eq!(inst.pos, [320.0, 240.0]);
+        assert_eq!(inst.anchor, [0.5, 0.5]);
+        // 1920x1080 铺满 16:9 虚拟容器 (853.33x480) -> cover = 480 / 1080
+        assert!((inst.size[1] - 480.0).abs() < 1e-3);
+        assert!((inst.size[0] - 480.0 * 16.0 / 9.0).abs() < 1e-2);
     }
 }
