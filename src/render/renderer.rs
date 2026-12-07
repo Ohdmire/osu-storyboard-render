@@ -832,6 +832,20 @@ pub fn prefetch_textures(
     sb: &CompiledStoryboard,
     deadline: Option<std::time::Instant>,
 ) -> usize {
+    prefetch_textures_cancellable(renderer, assets, sb, deadline, || false)
+}
+
+/// [`prefetch_textures`] 的可取消版本：每轮预取前调用 `cancelled()`，一旦为 true 立刻中止。
+pub fn prefetch_textures_cancellable<F: FnMut() -> bool>(
+    renderer: &mut Renderer,
+    assets: &mut Assets,
+    sb: &CompiledStoryboard,
+    deadline: Option<std::time::Instant>,
+    mut cancelled: F,
+) -> usize {
+    if cancelled() {
+        return 0;
+    }
     // (起播时刻, 逻辑路径):时间序保证时限内先备好最早登场的内容
     let mut wanted: Vec<(f32, String)> = Vec::new();
     for el in &sb.elements {
@@ -851,6 +865,9 @@ pub fn prefetch_textures(
     let budget = renderer.gpu_budget();
     let mut uploaded = 0;
     for (_, key) in &wanted {
+        if cancelled() {
+            break;
+        }
         if renderer.texture(&key).is_some() {
             continue;
         }
@@ -1109,5 +1126,19 @@ mod tests {
         // 1920x1080 铺满 16:9 虚拟容器 (853.33x480) -> cover = 480 / 1080
         assert!((inst.size[1] - 480.0).abs() < 1e-3);
         assert!((inst.size[0] - 480.0 * 16.0 / 9.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn prefetch_textures_cancellable_stops_immediately() {
+        use crate::osb::parser::parse;
+
+        let sb = parse("[Events]\nSprite,Background,Centre,\"a.png\",320,240\n F,0,0,1000,1\n").unwrap();
+        let compiled = CompiledStoryboard::compile(sb);
+        let mut renderer = test_renderer();
+        let mut assets = solid_assets(&[("a.png", 4, 4)]);
+
+        let uploaded = prefetch_textures_cancellable(&mut renderer, &mut assets, &compiled, None, || true);
+        assert_eq!(uploaded, 0);
+        assert!(renderer.texture("a.png").is_none());
     }
 }
