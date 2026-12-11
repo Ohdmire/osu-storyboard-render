@@ -1,95 +1,57 @@
 # osu-storyboard-render
 
-从 storyboard **源代码**（`.osb` 文件或 `.osu` 的 `[Events]` 节）直接渲染 osu! storyboard 的工具，渲染后端为 **wgpu**（Rust）。
+用 **wgpu 25** 从源码（`.osb` / `.osu [Events]` / `.osz`）直接渲染 osu! storyboard 的 **lib + CLI** crate。解析与时间轴展开由共享库 [osu-parse](https://github.com/Ohdmire/osu-parse) 提供（并 re-export 为 `osb` / `loader`），支持独立窗口播放、离屏 PNG 截图，以及作为库（`default-features = false` 去掉 `cli` 依赖）嵌入 [osu-replay-render](https://github.com/Ohdmire/osu-replay-render) 等宿主程序。
 
-不依赖 osu! 客户端：自己解析精灵/命令/循环/触发器源码、展开时间轴，然后用 GPU 实时绘制。
+## 快速开始
 
-```
-cargo run --release -- --demo                      # 播放内置 demo
-cargo run --release -- "Songs/xxx/xxx.osb"         # 播放真实 storyboard
-cargo run --release -- "beatmap.osz"               # .osz 自动解包（临时目录）
-cargo run --release -- --screenshot 30000 out.png "xxx.osz"   # 无窗口渲染一帧
-cargo run --release -- --list "xxx.osu"            # 打印解析摘要（含内嵌 Events 的 .osu）
-```
-
-## 功能
-
-### 已支持
-
-- **输入**：`.osb`、`.osu`（Events 内嵌 storyboard）、`.osz`（自动解包到临时目录，渲染 **所选难度 `.osu` 的 Events + 共用 `.osb`** 的合并结果，与 osu! 一致；`--diff` 选择难度）；UTF-8 BOM / `osu file format` 头行 / CRLF 均可处理
-- **元素**：`Sprite`、`Animation`（`LoopForever` / `LoopOnce`）、旧版数字背景行（`0,0,"bg.jpg",x,y`）
-- **命令**：`F`(Fade)、`M`/`MX`/`MY`(Move)、`S`(Scale)、`V`(VecScale)、`R`(Rotate)、`C`(Colour)、`P`(Parameter: `H`/`V` 翻转与 `A` 加色混合)
-- **命令组**：`L` 循环（按最长子命令时长展开迭代）、`T` 触发器（解析保留，见下）
-- **缓动**：全部 33 种（0..=32），公式与 osu!framework 对齐
-- **层与原点**：Background/Fail/Pass/Foreground/Overlay（注释区块与行内显式层两种写法）、10 种 origin 锚点（含 `CentreRight`），旋转/翻转围绕锚点
-- **渲染语义**：画家算法（层序 + 文件序）、命令窗口外元素不渲染、重叠命令后启动者生效、值在命令结束后保持、**通道首条命令开始前取其起始值**（lazer `ApplyInitialValue` 语义，Sprite 行 x/y 仅在该通道无命令时生效）、加色混合管线
-- **坐标系**：640×480 osu! 虚拟分辨率；读取 `.osu` 的 `WidescreenStoryboard` 标志——宽屏谱面高固定 480、宽随窗口纵横比向两侧扩展，非宽屏谱面固定 4:3（宽窗口两侧黑边），与 osu! 行为一致。`.osz` 里选了 `.osb` 时会从包内 `.osu` 读取该标志
-- **素材**：png/jpeg/bmp/tga/webp；路径反斜杠归一化、无扩展名时自动补 `.png`/`.jpg`/`.jpeg`、`sb/` 子目录回退、大小写不敏感回退（应对社区谱面的大小写混乱）
-- **运行模式**：winit 窗口实时播放（暂停/快进/调速/重播）、离屏渲染任意时刻为 PNG（无需显示服务器，可用于 CI / 批量出图）
-
-### 不渲染（仅解析并在 `--list` 中计数）
-
-- `Video` / 旧版视频行 —— 需要视频解码器，超出本项目范围
-- `Sample` 音效 —— 无音频输出
-- `T` 触发器组 —— 触发依赖游戏事件（打击音、Pass/Fail 切换）；渲染器没有游戏状态，故不自动激活。Pass/Fail 层可用 `--fail` 手动切换
-
-## 播放控制
-
-| 按键 | 功能 |
-|---|---|
-| `Space` | 暂停 / 继续 |
-| `←` / `→` | 快退 / 快进 1s（Shift：5s） |
-| `R` | 重新播放 |
-| `-` / `=` | 0.8× / 1.25× 调速 |
-| `Esc` | 退出 |
-
-标题栏实时显示当前时间与倍速。
-
-## 命令行
-
-```
-osu-storyboard-render [选项] [storyboard.osb | beatmap.osu | beatmap.osz]
-
---demo                    内置 demo（未指定文件时的默认值）
---assets <DIR>            素材目录（默认: storyboard 文件所在目录）
---diff <NAME>             打开 .osz 时选择难度（文件名子串匹配，默认包内第一个）
---width <N> --height <N>  窗口/截图尺寸（默认 1600x900；非宽屏谱面自动 4:3 黑边）
---start <MS>              起始时间（毫秒）
---speed <X>               播放倍速
---fail                    显示 Fail 层（默认 Pass 层）
---screenshot <MS> <FILE>  无窗口渲染一帧保存为 PNG 后退出
---list                    解析并打印摘要后退出
+```sh
+cargo run --release -- --demo                             # 播放内置 demo
+cargo run --release -- "Songs/xxx/xxx.osb"                # 播放 .osb
+cargo run --release -- "beatmap.osz"                      # 自动解包 .osz（所选难度 Events + 共用 .osb）
+cargo run --release -- --screenshot 30000 out.png "x.osz" # 无窗口离屏渲染单帧 PNG
+cargo run --release -- --list "xxx.osu"                   # 打印解析摘要
 ```
 
-环境变量 `RUST_LOG=info`（默认）输出 GPU 适配器、可见精灵数、缺失贴图等日志。
+### 命令行选项
 
-## 结构
+| 选项 | 默认值 | 说明 |
+|---|---|---|
+| `--demo` | 未指定文件时启用 | 播放内置 demo storyboard |
+| `--assets <DIR>` | 文件所在目录 | 指定素材根目录 |
+| `--diff <NAME>` | 包内首个难度 | `.osz` 难度选择（文件名子串匹配） |
+| `--width <N>` / `--height <N>` | `1600` × `900` | 窗口或截图尺寸（非宽屏谱面自动 4:3 黑边） |
+| `--start <MS>` | `0` | 起始时间（毫秒） |
+| `--speed <X>` | `1.0` | 播放倍速 |
+| `--fail` | `off` | 显示 `Fail` 层（默认 `Pass` 层） |
+| `--screenshot <MS> <FILE>` | — | 离屏渲染指定时刻并保存 PNG 后退出 |
+| `--list` | — | 打印解析摘要后退出 |
 
-```
+播放快捷键：`Space` 暂停/继续 · `←` / `→` 快退/快进 1s（`Shift` 5s）· `R` 重播 · `-` / `=` 0.8× / 1.25× 调速 · `Esc` 退出。
+
+## 功能与渲染特性
+
+- **完整解析与对齐**：支持 `Sprite`、`Animation`（`LoopForever` / `LoopOnce`）、旧版背景行、全部 33 种缓动、`L` 循环展开与 `T` 触发器（CLI 不自动激活）；对齐 osu!lazer 渲染语义（`ApplyInitialValue`、加色混合不累加 alpha、负缩放 `AdjustOrigin`、16:9 裁剪与 `WidescreenStoryboard`、`UseSkinSprites` 优先查皮肤贴图）。
+- **素材与异步预取**：支持 png / jpeg / bmp / tga / webp 与大小写/扩展名/`sb/` 回退，提供可取消的贴图预取接口 `prefetch_textures_cancellable`。
+- **实时超分（`render::upscale`）**：内置 WGSL compute **FSR 1** 与 **Anime4K**（`A/AA/B/BB/C/CA` 模式 × `S/M/L/VL/UL` 档位，基于 `anime4k-wgpu`），供宿主对视频帧或静态背景图放大。
+- **不独立渲染的元素**：`Video`、`Sample` 音效仅解析计数，由宿主（如 `osu-replay-render`）自行解码播放。
+
+## 模块结构
+
+```text
 src/
-├── main.rs              CLI 与运行模式分发
-├── render/
-│   ├── gpu.rs           wgpu Instance/Adapter/Device
-│   ├── texture.rs       贴图加载与路径回退
-│   ├── renderer.rs      精灵管线（普通/加色混合）、实例化绘制、build_draws
-│   ├── shader.wgsl      顶点变换（锚点/旋转/翻转）+ 采样
-│   └── demo.rs          内置 demo（源码 + 程序生成贴图）
-├── player.rs            winit 播放器
-└── screenshot.rs        离屏渲染 → PNG
+├── lib.rs                 库入口（re-export osb/loader，暴露 render 模块）
+├── main.rs                CLI 入口（cli feature）
+├── player.rs              winit 实时播放器（cli feature）
+├── screenshot.rs          离屏渲染 → PNG（cli feature）
+└── render/
+    ├── gpu.rs             wgpu Instance/Adapter/Device
+    ├── texture.rs         贴图加载、缓存上限与可取消预取
+    ├── renderer.rs        精灵管线（普通/加色混合）、实例化绘制与离屏合成
+    ├── upscale.rs         FSR 1 / Anime4K compute 超分管线
+    └── demo.rs            内置 demo 场景
 ```
 
-storyboard 解析（原 `src/osb/` + `loader.rs`:parser/model/easing/timeline、
-.osu Events + 共享 .osb 合并）已迁至共享 crate
-[osu-parse](../osu-parse) 的 `storyboard` 模块,本仓库 re-export 为
-`osu_storyboard_render::osb` / `::loader`,既有引用不受影响。
+## 验证与依赖
 
-渲染路径：解析 → 编译（`L` 展开为绝对时间命令，按通道分桶排序）→ 每帧 `state_at(t)` 求值 → 生成实例（位置/尺寸/锚点/旋转/颜色/翻转）→ 单顶点缓冲 + 实例缓冲逐精灵绘制。
-
-## 已验证
-
-- 30 个单元测试（解析、循环组缩进边界、缓动端点、循环展开、通道组合、通道初始值、层排序、投影矩阵、demo 自检）
-- 真实谱面（Songs 目录的 `Meaning`、`HAPPY PARTY TRAIN` 等 .osb，上千元素、5 万+ 命令）渲染结果与手工核对的可见性窗口一致
-
-## 依赖
-
-wgpu 24 / winit 0.30 / image 0.25，Linux（Vulkan/GL）、Windows、macOS 均可运行。
+- **测试**：`cargo test` — **16/16 passed**（解析/时间轴核心测试位于 `osu-parse`）。
+- **核心依赖**：`wgpu 25`、`image 0.25`、`anime4k-wgpu`、`osu-parse`；`cli` feature 额外启用 `winit 0.30`、`env_logger`、`zip`。
