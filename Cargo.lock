@@ -1397,6 +1397,8 @@ dependencies = [
 [[package]]
 name = "osu-parse"
 version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b492786798e068f9980375e4e88428c6d7af9718fe4dbd5d71b7befe0084c17"
 dependencies = [
  "lzma-rs",
 ]

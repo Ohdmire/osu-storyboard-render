@@ -23,7 +23,7 @@ cli = ["dep:winit", "dep:env_logger", "dep:zip"]
 
 [dependencies]
 # Shared .osu/.osb storyboard parsing (sibling checkout).
-osu-parse = { git = "https://github.com/Ohdmire/osu-parse.git" }
+osu-parse = "0.2.8"
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp"] }
@@ -39,7 +39,4 @@ zip = { version = "2", default-features = false, features = ["deflate"], optiona
 [profile.dev]
 opt-level = 1
 
-# 本地 sibling checkout 接管同 URL git 依赖：
-# 开发期改 osu-parse 时直接用本地代码。
-[patch."https://github.com/Ohdmire/osu-parse.git"]
-osu-parse = { path = "../osu-parse" }
+
