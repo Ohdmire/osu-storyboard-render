@@ -13,10 +13,9 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn new(surface: Option<&wgpu::Surface>) -> Result<GpuContext> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::all();
+        let instance = wgpu::Instance::new(desc);
         GpuContext::with_instance(instance, surface)
     }
 
@@ -26,6 +25,7 @@ impl GpuContext {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: surface,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .map_err(|e| anyhow!("未找到可用的 GPU 适配器({e};尝试安装 vulkan 驱动或设置 WGPU_BACKEND=gl)"))?;
         log::info!(
@@ -51,6 +51,6 @@ impl GpuContext {
 
     /// 阻塞等待 GPU 完成（buffer map 回读前使用）。
     pub fn wait(&self) {
-        let _ = self.device.poll(wgpu::PollType::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 }

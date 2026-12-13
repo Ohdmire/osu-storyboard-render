@@ -158,7 +158,7 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
 
@@ -192,6 +192,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             dummy.as_image_copy(),
@@ -313,6 +314,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         write_rgba(&self.queue, &texture, w, h, premult.as_raw());
         let view = texture.create_view(&Default::default());
@@ -371,6 +373,7 @@ impl Renderer {
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     }));
                 }
                 let staging = self.video_staging.as_ref().unwrap();
@@ -448,11 +451,11 @@ impl Renderer {
         {
             let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("sprite layout"),
-                bind_group_layouts: &[&self.globals_layout, &self.tex_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self.globals_layout), Some(&self.tex_layout)],
+                immediate_size: 0,
             });
             let vertex_buffers = [
-                wgpu::VertexBufferLayout {
+                Some(wgpu::VertexBufferLayout {
                     array_stride: 8,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[wgpu::VertexAttribute {
@@ -460,8 +463,8 @@ impl Renderer {
                         offset: 0,
                         shader_location: 0,
                     }],
-                },
-                wgpu::VertexBufferLayout {
+                }),
+                Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
@@ -472,7 +475,7 @@ impl Renderer {
                         wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 28, shader_location: 5 },  // color
                         wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 44, shader_location: 6 },  // flip
                     ],
-                },
+                }),
             ];
             let make = |blend: wgpu::BlendState| {
                 self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -497,7 +500,7 @@ impl Renderer {
                     primitive: wgpu::PrimitiveState::default(),
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
+                    multiview_mask: None,
                     cache: None,
                 })
             };
@@ -641,6 +644,7 @@ impl Renderer {
                 label: Some("storyboard pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         // 子矩形模式必须保留图集其余内容,清屏交给 REPLACE 四边形
@@ -656,6 +660,7 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if let Some((x, y, w, h)) = subrect {
                 pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);

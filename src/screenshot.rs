@@ -32,6 +32,7 @@ pub fn render_screenshot(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     renderer.render(&view, wgpu::TextureFormat::Rgba8Unorm, width, height, sb.widescreen, &draws, [0.0, 0.0, 0.0, 1.0]);
@@ -69,7 +70,9 @@ pub fn render_screenshot(
         .map_err(|_| anyhow::anyhow!("GPU 回读失败"))?
         .map_err(|e| anyhow::anyhow!("映射缓冲区失败: {e:?}"))?;
 
-    let data = slice.get_mapped_range();
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| anyhow::anyhow!("映射缓冲区失败: {e:?}"))?;
     let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height as usize {
         let src = &data[y * bytes_per_row as usize..y * bytes_per_row as usize + width as usize * 4];

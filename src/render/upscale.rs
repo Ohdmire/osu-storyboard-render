@@ -141,6 +141,7 @@ impl OutTex {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         OutTex { texture, view, size }
@@ -224,15 +225,15 @@ impl FsrResources {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let easu_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fsr easu"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("fsr easu pl"),
-                bind_group_layouts: &[&easu_bgl, &params_bgl],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&easu_bgl), Some(&params_bgl)],
+                immediate_size: 0,
             })),
             module: &device.create_shader_module(wgpu::include_wgsl!("shaders/fsr_easu.wgsl")),
             entry_point: Some("main"),
@@ -243,8 +244,8 @@ impl FsrResources {
             label: Some("fsr rcas"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("fsr rcas pl"),
-                bind_group_layouts: &[&rcas_bgl],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&rcas_bgl)],
+                immediate_size: 0,
             })),
             module: &device.create_shader_module(wgpu::include_wgsl!("shaders/fsr_rcas.wgsl")),
             entry_point: Some("main"),
@@ -312,15 +313,15 @@ impl ScaleResources {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("scale fit"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("scale pl"),
-                bind_group_layouts: &[&bgl, &params_bgl],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bgl), Some(&params_bgl)],
+                immediate_size: 0,
             })),
             module: &device.create_shader_module(wgpu::include_wgsl!("shaders/scale.wgsl")),
             entry_point: Some("main"),
@@ -402,8 +403,8 @@ impl Upscaler {
             UpscaleMode::Off => {
                 if (source.width(), source.height()) == dst {
                     encoder.copy_texture_to_texture(
-                        wgpu::ImageCopyTexture { texture: source, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                        wgpu::ImageCopyTexture { texture: &out.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        wgpu::TexelCopyTextureInfo { texture: source, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        wgpu::TexelCopyTextureInfo { texture: &out.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                         wgpu::Extent3d { width: dst.0, height: dst.1, depth_or_array_layers: 1 },
                     );
                 } else {
@@ -596,11 +597,12 @@ pub fn upscale_image<'a>(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     queue.write_texture(
-        wgpu::ImageCopyTexture { texture: &staging, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo { texture: &staging, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         rgba,
-        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     let mut up = Upscaler::new(device, queue, mode);
@@ -621,16 +623,16 @@ pub fn upscale_image<'a>(
             mapped_at_creation: false,
         });
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture { texture: &out, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(bpr_aligned), rows_per_image: Some(target.1) } },
+            wgpu::TexelCopyTextureInfo { texture: &out, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr_aligned), rows_per_image: Some(target.1) } },
             wgpu::Extent3d { width: target.0, height: target.1, depth_or_array_layers: 1 },
         );
         queue.submit([encoder.finish()]);
         let slice = buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let data = {
-            let mapped = slice.get_mapped_range();
+            let mapped = slice.get_mapped_range().expect("map upscale readback");
             mapped.to_vec()
         };
         buf.unmap();
@@ -653,7 +655,7 @@ mod tests {
     use super::*;
 
     fn gpu() -> (wgpu::Device, wgpu::Queue) {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .expect("adapter");
         let mut features = wgpu::Features::empty();
@@ -750,7 +752,7 @@ mod tests {
         assert_eq!((w, h), (64, 64));
         assert!(b.iter().eq(src.as_raw().iter()));
         // 严格大于目标(128 > 64):跳过,原样返回
-        let (w, h, b) = upscale_image(&device, &queue, (128, 128, vec![128u8; 128 * 128 * 4].as_slice()), UpscaleMode::Fsr1, (64, 64));
+        let (w, h, _b) = upscale_image(&device, &queue, (128, 128, vec![128u8; 128 * 128 * 4].as_slice()), UpscaleMode::Fsr1, (64, 64));
         assert_eq!((w, h), (128, 128));
         // 同尺寸:执行链(尺寸不变、内容被重建 —— 字节应有所变化)
         let (w, h, b) = upscale_image(&device, &queue, (64, 64, src.as_raw()), UpscaleMode::Fsr1, (64, 64));
@@ -788,11 +790,12 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
-            wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             img.as_raw(),
-            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         tex

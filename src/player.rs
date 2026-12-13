@@ -109,6 +109,7 @@ impl App {
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
                 width: w,
                 height: h,
                 present_mode: wgpu::PresentMode::AutoVsync,
@@ -151,25 +152,32 @@ impl App {
 
     fn render_frame(&mut self) {
         let Some(surface) = &self.surface else { return };
+        let Some(ctx) = &self.ctx else { return };
         let Some(renderer) = &mut self.renderer else { return };
         let Some(sb) = &self.sb else { return };
         let Some(assets) = &mut self.assets else { return };
 
         let frame = match surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+            wgpu::CurrentSurfaceTexture::Success(f) => f,
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                drop(f);
                 self.configure_surface();
                 return;
             }
-            Err(e) => {
-                log::warn!("获取帧失败: {e:?}");
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.configure_surface();
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                log::warn!("获取帧失败: Surface validation error");
                 return;
             }
         };
         let view = frame.texture.create_view(&Default::default());
         let draws = build_draws(renderer, assets, sb, self.clock.t, self.fail);
         renderer.render(&view, self.format, self.size.0, self.size.1, sb.widescreen, &draws, [0.0, 0.0, 0.0, 1.0]);
-        frame.present();
+        ctx.queue.present(frame);
 
         // 每 300ms 更新一次标题
         if self.title_at.elapsed().as_millis() > 300 {
@@ -198,10 +206,9 @@ impl ApplicationHandler for App {
         let inner = window.inner_size();
         self.size = (inner.width.max(1), inner.height.max(1));
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::all();
+        let instance = wgpu::Instance::new(desc);
         let surface = instance
             .create_surface(window.clone())
             .expect("创建 surface 失败");
