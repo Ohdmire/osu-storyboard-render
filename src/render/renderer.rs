@@ -86,14 +86,19 @@ pub struct Renderer {
     dummy_bg: wgpu::BindGroup,
     /// 视频通道超分(None = 关):原帧先上常驻 staging 纹理,经
     /// [`Upscaler`] 放大后以 `set_frame_texture` 换入视频槽位。
+    #[cfg(feature = "upscale")]
     upscale: Option<crate::render::upscale::Upscaler>,
     /// 超分目标尺寸(SB 合成槽分辨率,视频精灵的最终采样分辨率)。
+    #[cfg(feature = "upscale")]
     upscale_target: (u32, u32),
     /// 视频原帧的常驻 staging 纹理(尺寸随视频变化重建)。
+    #[cfg(feature = "upscale")]
     video_staging: Option<wgpu::Texture>,
     /// 上次换绑视频槽位时的超分代数(输出纹理重建检测)。
+    #[cfg(feature = "upscale")]
     video_upscale_gen_seen: u64,
     /// 视频超分配置日志只打一次(尺寸/模式变化时重置)。
+    #[cfg(feature = "upscale")]
     video_upscale_logged: bool,
 }
 
@@ -229,10 +234,15 @@ impl Renderer {
             frame: 0,
             last_used: HashMap::new(),
             dummy_bg,
+            #[cfg(feature = "upscale")]
             upscale: None,
+            #[cfg(feature = "upscale")]
             upscale_target: (0, 0),
+            #[cfg(feature = "upscale")]
             video_staging: None,
+            #[cfg(feature = "upscale")]
             video_upscale_gen_seen: u64::MAX,
+            #[cfg(feature = "upscale")]
             video_upscale_logged: false,
         }
     }
@@ -240,6 +250,7 @@ impl Renderer {
     /// 视频通道超分开关与目标尺寸(`target` = SB 合成槽分辨率:放大后
     /// 的视频纹理以该分辨率进入合成,替代合成器内部的线性拉伸)。
     /// Off 时恢复原帧直传。模式/目标变更即时生效,无需重载。
+    #[cfg(feature = "upscale")]
     pub fn set_video_upscale(
         &mut self,
         mode: crate::render::upscale::UpscaleMode,
@@ -261,6 +272,17 @@ impl Renderer {
             }
         }
         log::info!("[video-upscale] 配置: {:?} → 槽位 {}x{}", mode, target.0, target.1);
+    }
+
+    #[cfg(not(feature = "upscale"))]
+    pub fn set_video_upscale(
+        &mut self,
+        mode: crate::render::upscale::UpscaleMode,
+        _target: (u32, u32),
+    ) {
+        if mode != crate::render::upscale::UpscaleMode::Off {
+            log::warn!("[video-upscale] 忽略 {:?}：编译时未启用 upscale feature", mode);
+        }
     }
 
     /// GPU 贴图内存预算(字节):超出后 LRU 淘汰未在本帧使用的贴图槽,
@@ -341,6 +363,7 @@ impl Renderer {
     /// 链放大到 `upscale_target`,再以 GPU 纹理换入视频槽位。
     pub fn write_frame(&mut self, key: &str, w: u32, h: u32, rgba: &[u8]) -> bool {
         debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
+        #[cfg(feature = "upscale")]
         if self.upscale.is_some() {
             let slot = self.upscale_target;
             // 目标保持源宽高比(宽向贴合槽位):非 16:9 视频不被拉伸,

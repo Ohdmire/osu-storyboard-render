@@ -20,6 +20,8 @@ default = ["cli"]
 # osu-replay-render / ReplayOA)以 default-features = false 依赖本库,
 # 不把这些依赖拉进 Android 等目标。
 cli = ["dep:winit", "dep:env_logger", "dep:zip"]
+# 实时超分(FSR 1 / Anime4K):默认关闭，仅需要超分的宿主(如 Aria)按需开启。
+upscale = ["dep:anime4k-wgpu"]
 
 [dependencies]
 # Shared .osu/.osb storyboard parsing (sibling checkout).
@@ -30,8 +32,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 log = "0.4"
 pollster = "0.4"
 wgpu = "31.0.1"
-# 实时超分(WGSL compute,MIT):FSR/Anime4K,视频帧与 BG 放大(经 upscale 模块)。
-anime4k-wgpu = { git = "https://github.com/Ohdmire/anime4k-wgpu.git", branch = "upgrade-wgpu31" }
+# 实时超分(WGSL compute,MIT):FSR/Anime4K,视频帧与 BG 放大(经 upscale feature 按需启用)。
+anime4k-wgpu = { git = "https://github.com/Ohdmire/anime4k-wgpu.git", branch = "upgrade-wgpu31", optional = true }
 env_logger = { version = "0.11", default-features = false, optional = true }
 winit = { version = "0.30", optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }

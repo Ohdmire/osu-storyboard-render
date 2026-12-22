@@ -14,9 +14,12 @@
 //! `set_frame_texture` 换视频纹理;静态一次性路径:[`upscale_image`]
 //! (BG 载入期放大后回读成 CPU 图像)。
 
+#[cfg(feature = "upscale")]
 use anime4k_wgpu::PipelineExecutor;
+#[cfg(feature = "upscale")]
 use anime4k_wgpu::presets::{Anime4KPerformancePreset, Anime4KPreset};
 
+#[cfg(feature = "upscale")]
 const WORKGROUP: u32 = 8;
 
 /// 超分算法选择。Anime4K 三条链(lively/Anime4K 的 Mode):
@@ -116,8 +119,12 @@ impl UpscaleMode {
     }
 }
 
-/// 可复用的目标尺寸纹理(storage 写入 + 可采样 + 可回读)。
-struct OutTex {
+#[cfg(feature = "upscale")]
+mod gpu {
+    use super::*;
+
+    /// 可复用的目标尺寸纹理(storage 写入 + 可采样 + 可回读)。
+    pub(super) struct OutTex {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     size: (u32, u32),
@@ -649,8 +656,43 @@ pub fn upscale_image<'a>(
     };
     (target.0, target.1, std::borrow::Cow::Owned(out))
 }
+}
+
+#[cfg(feature = "upscale")]
+pub use gpu::{Upscaler, upscale_image};
+
+#[cfg(not(feature = "upscale"))]
+pub fn upscale_image<'a>(
+    _device: &wgpu::Device,
+    _queue: &wgpu::Queue,
+    src: (u32, u32, &'a [u8]),
+    mode: UpscaleMode,
+    _target: (u32, u32),
+) -> (u32, u32, std::borrow::Cow<'a, [u8]>) {
+    if mode != UpscaleMode::Off {
+        log::warn!("[upscale_image] 忽略 {:?}：编译时未启用 upscale feature", mode);
+    }
+    (src.0, src.1, std::borrow::Cow::Borrowed(src.2))
+}
 
 #[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn upscale_mode_parse_and_as_str() {
+        assert_eq!(UpscaleMode::parse("off"), UpscaleMode::Off);
+        assert_eq!(UpscaleMode::parse("fsr"), UpscaleMode::Fsr1);
+        assert_eq!(UpscaleMode::parse("fsr1"), UpscaleMode::Fsr1);
+        assert_eq!(UpscaleMode::parse("anime4k"), UpscaleMode::Anime4K(A4kMode::A, A4kQuality::M));
+        assert_eq!(UpscaleMode::parse("anime4k-c-l"), UpscaleMode::Anime4K(A4kMode::C, A4kQuality::L));
+        assert_eq!(UpscaleMode::Fsr1.as_str(), "fsr");
+        assert_eq!(UpscaleMode::Off.as_str(), "off");
+        assert_eq!(UpscaleMode::Anime4K(A4kMode::A, A4kQuality::M).as_str(), "anime4k-a");
+    }
+}
+
+#[cfg(all(test, feature = "upscale"))]
 mod tests {
     use super::*;
 
