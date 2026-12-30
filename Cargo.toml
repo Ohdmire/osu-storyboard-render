@@ -41,4 +41,7 @@ zip = { version = "2", default-features = false, features = ["deflate"], optiona
 [profile.dev]
 opt-level = 1
 
+[patch.crates-io]
+osu-parse = { path = "../osu-parse" }
+
 

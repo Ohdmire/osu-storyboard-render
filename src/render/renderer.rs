@@ -38,6 +38,9 @@ pub struct Draw {
     /// DimLevel 以 Gray(1-dim) 乘在故事板内容上(含 Overlay 代理),跟随
     /// 背景亮度滑块实时变化。
     pub dim: f32,
+    /// 是否受故事板容器遮罩裁剪（lazer `StoryboardLayer.Masking = true`；
+    /// `StoryboardVideoLayer` 为 `false`，不按 4:3 裁切视频）。
+    pub masked: bool,
     pub instance: GpuInstance,
 }
 
@@ -695,6 +698,7 @@ impl Renderer {
             pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
 
             let mut cur_additive: Option<bool> = None;
+            let mut cur_masked: Option<bool> = None;
             let mut i: u32 = 0;
             if subrect.is_some() {
                 pass.set_pipeline(&pipelines.clear);
@@ -706,13 +710,12 @@ impl Renderer {
             // 非宽屏固定 4:3(640×480),宽屏固定 16:9(853.33×480),均居中;
             // 目标视口更宽时(如 16:9 播 4:3,或 21:9 播 16:9)用 scissor 裁剪到容器,
             // 容器外的屏幕区域保持透明。清除四边形在遮罩之前执行(整槽清透)。
+            // `Video` 层 `Masking = false`（`draw.masked == false`）时放开到整个视口。
             let (vx, vy, vw, vh) =
                 subrect.map_or((0, 0, width, height), |(x, y, w, h)| (x, y, w, h));
             let (mx, my, mw, mh) = container_mask_rect(vx, vy, vw, vh, widescreen);
-            if mw < vw && mw > 0 && mh > 0 {
-                pass.set_scissor_rect(mx, my, mw, mh);
-            }
-            // 连续同纹理 + 同混合模式的 draw 合并为一次实例化绘制:
+            let need_mask_toggle = mw < vw && mw > 0 && mh > 0;
+            // 连续同纹理 + 同混合模式 + 同遮罩状态的 draw 合并为一次实例化绘制:
             // 绘制顺序、实例数据、管线切换时机与逐精灵绘制完全一致,
             // 只是省掉重复的 set_bind_group/draw_indexed(wgpu 每次调用
             // 都有验证与驱动开销;world.execute(me) 类生成式 SB 峰值
@@ -725,15 +728,25 @@ impl Renderer {
                     continue;
                 };
                 let additive = d.additive;
+                let masked = d.masked;
                 if cur_additive != Some(additive) {
                     let pipe = if additive { &pipelines.additive } else { &pipelines.normal };
                     pass.set_pipeline(pipe);
                     cur_additive = Some(additive);
                 }
+                if need_mask_toggle && cur_masked != Some(masked) {
+                    if masked {
+                        pass.set_scissor_rect(mx, my, mw, mh);
+                    } else {
+                        pass.set_scissor_rect(vx, vy, vw, vh);
+                    }
+                    cur_masked = Some(masked);
+                }
                 pass.set_bind_group(1, &slot.bind_group, &[]);
                 let run_start = i;
                 while idx < draws.len()
                     && draws[idx].additive == additive
+                    && draws[idx].masked == masked
                     && draws[idx].texture == d.texture
                 {
                     idx += 1;
@@ -1025,6 +1038,7 @@ pub fn build_draws_filtered(
             texture: key,
             additive: st.additive,
             dim,
+            masked: el.layer != Layer::Video,
             instance: inst,
         });
     }
@@ -1260,5 +1274,25 @@ mod tests {
         let draws = build_draws(&mut renderer, &mut assets, &compiled, 100.0, FailState::Pass);
         assert!(draws.is_empty());
         assert_eq!(prefetch_textures(&mut renderer, &mut assets, &compiled, None), 0);
+    }
+
+    #[test]
+    fn build_draws_sets_masked_false_only_for_video_layer() {
+        use crate::osb::parser::parse;
+
+        let sb = parse(
+            "[Events]\n\
+             Sprite,Video,Centre,\"a.png\",320,240\n F,0,0,1000,1\n\
+             Sprite,Background,Centre,\"a.png\",320,240\n F,0,0,1000,1\n",
+        )
+        .unwrap();
+        let compiled = CompiledStoryboard::compile(sb);
+        let mut renderer = test_renderer();
+        let mut assets = solid_assets(&[("a.png", 8, 8)]);
+
+        let draws = build_draws(&mut renderer, &mut assets, &compiled, 100.0, FailState::Pass);
+        assert_eq!(draws.len(), 2);
+        assert!(!draws[0].masked, "Video 层不应用 4:3 容器遮罩");
+        assert!(draws[1].masked, "Background 层应用容器遮罩");
     }
 }
