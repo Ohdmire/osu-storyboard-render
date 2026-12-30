@@ -842,7 +842,7 @@ pub fn build_draws(
     renderer: &mut Renderer,
     assets: &mut Assets,
     sb: &CompiledStoryboard,
-    t: f32,
+    t: f64,
     fail: FailState,
 ) -> Vec<Draw> {
     build_draws_filtered(renderer, assets, sb, t, fail, 1.0, |_| true)
@@ -875,14 +875,18 @@ pub fn prefetch_textures_cancellable<F: FnMut() -> bool>(
         return 0;
     }
     // (起播时刻, 逻辑路径):时间序保证时限内先备好最早登场的内容
-    let mut wanted: Vec<(f32, String)> = Vec::new();
+    let mut wanted: Vec<(f64, String)> = Vec::new();
     for el in &sb.elements {
         match &el.animation {
             None => wanted.push((el.start, normalize_path(&el.path))),
             Some(a) => {
-                let count = assets
-                    .skin_animation_frame_count(&el.path)
-                    .unwrap_or(a.frame_count.max(1) as usize);
+                let count = if sb.use_skin_sprites {
+                    assets
+                        .skin_animation_frame_count(&el.path)
+                        .unwrap_or(a.frame_count as usize)
+                } else {
+                    a.frame_count as usize
+                };
                 for i in 0..count {
                     wanted.push((el.start, normalize_path(&frame_path(&el.path, i))));
                 }
@@ -905,7 +909,7 @@ pub fn prefetch_textures_cancellable<F: FnMut() -> bool>(
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break;
         }
-        if let Some(img) = assets.get(key) {
+        if let Some(img) = assets.get_with_skin(key, sb.use_skin_sprites) {
             renderer.upload_texture(key, img);
             // 与 build_draws_filtered 同策略:无淘汰可能时 CPU 副本纯浪费
             if !renderer.gpu_budgeted() {
@@ -924,7 +928,7 @@ pub fn build_draws_filtered(
     renderer: &mut Renderer,
     assets: &mut Assets,
     sb: &CompiledStoryboard,
-    t: f32,
+    t: f64,
     fail: FailState,
     dim: f32,
     include: impl Fn(&Layer) -> bool,
@@ -953,17 +957,24 @@ pub fn build_draws_filtered(
         }
         let logical = match &el.animation {
             None => el.path.clone(),
-            Some(_) => {
-                let frame = match assets.skin_animation_frame_count(&el.path) {
-                    Some(skin_frames) => el.frame_at_with_count(t, skin_frames),
-                    None => el.frame_at(t),
+            Some(a) => {
+                let frame_count = if sb.use_skin_sprites {
+                    assets
+                        .skin_animation_frame_count(&el.path)
+                        .unwrap_or(a.frame_count as usize)
+                } else {
+                    a.frame_count as usize
                 };
+                if frame_count == 0 {
+                    continue;
+                }
+                let frame = el.frame_at_with_count(t, frame_count);
                 frame_path(&el.path, frame)
             }
         };
         let key = normalize_path(&logical);
         if renderer.texture(&key).is_none() {
-            if let Some(img) = assets.get(&key) {
+            if let Some(img) = assets.get_with_skin(&key, sb.use_skin_sprites) {
                 renderer.upload_texture(&key, img);
                 // 无预算限制时 GPU 永不淘汰,CPU 副本是纯双驻留,上传后
                 // 即弃;有预算时保留副本,LRU 淘汰后的回归从缓存重传,
@@ -1168,5 +1179,86 @@ mod tests {
         let uploaded = prefetch_textures_cancellable(&mut renderer, &mut assets, &compiled, None, || true);
         assert_eq!(uploaded, 0);
         assert!(renderer.texture("a.png").is_none());
+    }
+
+    #[test]
+    fn use_skin_sprites_gates_skin_lookup_and_frame_count() {
+        use crate::osb::parser::parse;
+
+        let dir = std::env::temp_dir().join(format!("osu_sb_skin_test_{}", std::process::id()));
+        let skin_dir = dir.join("skin");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&skin_dir).unwrap();
+
+        let save = |path: &std::path::Path, w: u32, h: u32, rgb: [u8; 3]| {
+            RgbaImage::from_pixel(w, h, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
+                .save(path)
+                .unwrap();
+        };
+        let sb_sprite = dir.join("spr.png");
+        let skin_sprite = skin_dir.join("spr.png");
+        save(&sb_sprite, 8, 8, [255, 0, 0]);
+        save(&skin_sprite, 16, 16, [0, 255, 0]);
+
+        let skin_anim0 = skin_dir.join("anim0.png");
+        let skin_anim1 = skin_dir.join("anim1.png");
+        save(&dir.join("anim0.png"), 10, 10, [255, 0, 0]);
+        save(&skin_anim0, 20, 20, [0, 0, 255]);
+        save(&skin_anim1, 20, 20, [0, 255, 255]);
+
+        let mut skin_files = HashMap::new();
+        skin_files.insert("spr".to_string(), skin_sprite);
+        skin_files.insert("anim0".to_string(), skin_anim0);
+        skin_files.insert("anim1".to_string(), skin_anim1);
+
+        let sb_text = |flag: u8| {
+            format!(
+                "[General]\nUseSkinSprites: {flag}\n[Events]\n\
+                 Sprite,Background,Centre,\"spr.png\",320,240\n F,0,0,1000,1\n\
+                 Animation,Background,Centre,\"anim.png\",320,240,1,100,LoopForever\n F,0,0,1000,1\n"
+            )
+        };
+
+        // UseSkinSprites: 0 -> 忽略皮肤贴图与皮肤动画帧数
+        let cs_off = CompiledStoryboard::compile(parse(&sb_text(0)).unwrap());
+        let mut r_off = test_renderer();
+        let mut a_off = Assets::disk(&dir);
+        a_off.set_skin_files(skin_files.clone());
+        let draws_off = build_draws(&mut r_off, &mut a_off, &cs_off, 150.0, FailState::Pass);
+        assert_eq!(draws_off.len(), 2);
+        assert_eq!(draws_off[0].instance.size, [8.0, 8.0]);
+        assert_eq!(draws_off[1].texture, "anim0.png");
+        assert_eq!(draws_off[1].instance.size, [10.0, 10.0]);
+
+        // UseSkinSprites: 1 -> 优先使用皮肤贴图与皮肤连续帧（t=150ms 命中第 1 帧）
+        let cs_on = CompiledStoryboard::compile(parse(&sb_text(1)).unwrap());
+        let mut r_on = test_renderer();
+        let mut a_on = Assets::disk(&dir);
+        a_on.set_skin_files(skin_files);
+        let draws_on = build_draws(&mut r_on, &mut a_on, &cs_on, 150.0, FailState::Pass);
+        assert_eq!(draws_on.len(), 2);
+        assert_eq!(draws_on[0].instance.size, [16.0, 16.0]);
+        assert_eq!(draws_on[1].texture, "anim1.png");
+        assert_eq!(draws_on[1].instance.size, [20.0, 20.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_draws_skips_zero_frame_animation() {
+        use crate::osb::parser::parse;
+
+        let sb = parse(
+            "[Events]\n\
+             Animation,Background,Centre,\"a.png\",320,240,0,100,LoopForever\n F,0,0,1000,1\n",
+        )
+        .unwrap();
+        let compiled = CompiledStoryboard::compile(sb);
+        let mut renderer = test_renderer();
+        let mut assets = solid_assets(&[("a0.png", 8, 8)]);
+
+        let draws = build_draws(&mut renderer, &mut assets, &compiled, 100.0, FailState::Pass);
+        assert!(draws.is_empty());
+        assert_eq!(prefetch_textures(&mut renderer, &mut assets, &compiled, None), 0);
     }
 }

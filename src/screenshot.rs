@@ -11,7 +11,7 @@ use std::sync::mpsc;
 pub fn render_screenshot(
     sb: &CompiledStoryboard,
     assets: &mut Assets,
-    time: f32,
+    time: f64,
     width: u32,
     height: u32,
     fail: FailState,

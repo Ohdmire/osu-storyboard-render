@@ -17,23 +17,23 @@ use winit::window::{Window, WindowAttributes};
 pub struct PlayerConfig {
     pub width: u32,
     pub height: u32,
-    pub start: f32,
-    pub speed: f32,
+    pub start: f64,
+    pub speed: f64,
     pub fail: FailState,
 }
 
 struct Clock {
-    t: f32,
+    t: f64,
     playing: bool,
-    speed: f32,
+    speed: f64,
     last: Option<Instant>,
 }
 
 impl Clock {
-    fn step(&mut self, end: f32) {
+    fn step(&mut self, end: f64) {
         let now = Instant::now();
         if let Some(prev) = self.last.replace(now) {
-            let dt = now.duration_since(prev).as_millis().min(250) as f32;
+            let dt = now.duration_since(prev).as_secs_f64().min(0.25) * 1000.0;
             if self.playing {
                 self.t += dt * self.speed;
                 if self.t > end {
@@ -146,8 +146,8 @@ impl App {
         }
     }
 
-    fn cfg_limit(&self) -> f32 {
-        self.sb.as_ref().map(|s| s.duration + 1500.0).unwrap_or(f32::MAX)
+    fn cfg_limit(&self) -> f64 {
+        self.sb.as_ref().map(|s| s.duration + 1500.0).unwrap_or(f64::MAX)
     }
 
     fn render_frame(&mut self) {

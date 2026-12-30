@@ -124,9 +124,13 @@ impl Assets {
     }
 
     pub fn get(&mut self, logical: &str) -> Option<&RgbaImage> {
+        self.get_with_skin(logical, true)
+    }
+
+    pub fn get_with_skin(&mut self, logical: &str, use_skin: bool) -> Option<&RgbaImage> {
         let norm = normalize_path(logical);
         if !self.cache.contains_key(&norm) {
-            let loaded = self.load(&norm);
+            let loaded = self.load(&norm, use_skin);
             if loaded.is_none() && self.warned.insert(norm.clone()) {
                 log::warn!("缺少贴图: {norm}");
             }
@@ -181,7 +185,7 @@ impl Assets {
         }
     }
 
-    fn load(&mut self, norm: &str) -> Option<RgbaImage> {
+    fn load(&mut self, norm: &str, use_skin: bool) -> Option<RgbaImage> {
         if !self.memory.is_empty() {
             let lower = norm.to_lowercase();
             if let Some(img) = self.memory.get(&lower) {
@@ -196,7 +200,7 @@ impl Assets {
             return None;
         }
 
-        if !self.skin_files.is_empty() {
+        if use_skin && !self.skin_files.is_empty() {
             let lower = norm.to_lowercase();
             let stem = match lower.rfind('.') {
                 Some(i) if !lower[i + 1..].contains('/') => &lower[..i],

@@ -47,12 +47,12 @@ struct Args {
     diff: Option<String>,
     width: u32,
     height: u32,
-    start: f32,
-    speed: f32,
+    start: f64,
+    speed: f64,
     fail: bool,
     list: bool,
-    screenshot: Option<(f32, PathBuf)>,
-    dump_visible: Option<f32>,
+    screenshot: Option<(f64, PathBuf)>,
+    dump_visible: Option<f64>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args> {
@@ -107,14 +107,14 @@ fn parse_args(argv: &[String]) -> Result<Args> {
                     .context("--speed 需为数值")?
             }
             "--screenshot" => {
-                let ms: f32 = value(argv, &mut i, "--screenshot")?
+                let ms: f64 = value(argv, &mut i, "--screenshot")?
                     .parse()
                     .context("--screenshot 需为毫秒数")?;
                 let out = PathBuf::from(value(argv, &mut i, "--screenshot <MS>")?);
                 args.screenshot = Some((ms, out));
             }
             "--dump-visible" => {
-                let ms: f32 = value(argv, &mut i, "--dump-visible")?
+                let ms: f64 = value(argv, &mut i, "--dump-visible")?
                     .parse()
                     .context("--dump-visible 需为毫秒数")?;
                 args.dump_visible = Some(ms);
