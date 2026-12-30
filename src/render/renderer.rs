@@ -41,6 +41,8 @@ pub struct Draw {
     /// 是否受故事板容器遮罩裁剪（lazer `StoryboardLayer.Masking = true`；
     /// `StoryboardVideoLayer` 为 `false`，不按 4:3 裁切视频）。
     pub masked: bool,
+    /// 声明顺序（跨 `Sprite`/`Animation`/`Video` 全局递增，用于 Video 层交错 Z 序）。
+    pub order: usize,
     pub instance: GpuInstance,
 }
 
@@ -97,9 +99,6 @@ pub struct Renderer {
     /// 视频原帧的常驻 staging 纹理(尺寸随视频变化重建)。
     #[cfg(feature = "upscale")]
     video_staging: Option<wgpu::Texture>,
-    /// 上次换绑视频槽位时的超分代数(输出纹理重建检测)。
-    #[cfg(feature = "upscale")]
-    video_upscale_gen_seen: u64,
     /// 视频超分配置日志只打一次(尺寸/模式变化时重置)。
     #[cfg(feature = "upscale")]
     video_upscale_logged: bool,
@@ -244,8 +243,6 @@ impl Renderer {
             #[cfg(feature = "upscale")]
             video_staging: None,
             #[cfg(feature = "upscale")]
-            video_upscale_gen_seen: u64::MAX,
-            #[cfg(feature = "upscale")]
             video_upscale_logged: false,
         }
     }
@@ -262,10 +259,6 @@ impl Renderer {
         use crate::render::upscale::{UpscaleMode, Upscaler};
         self.upscale_target = target;
         self.video_upscale_logged = false;
-        // 新 Upscaler 的代数从 0 重新计:不复位 seen 的话,旧值恰好相等时
-        // 会被误判"输出纹理未变"而跳过重绑 —— 视频槽位继续采样已被
-        // 丢弃的旧输出纹理(不再更新),画面冻在最后一帧
-        self.video_upscale_gen_seen = u64::MAX;
         match mode {
             UpscaleMode::Off => self.upscale = None,
             m => {
@@ -407,18 +400,55 @@ impl Renderer {
                 let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("video upscale"),
                 });
-                let (out, gen) = {
-                    let up = self.upscale.as_mut().unwrap();
-                    (up.process(&mut encoder, staging, target), up.generation())
+                let out = self.upscale.as_mut().unwrap().process(&mut encoder, staging, target);
+                let copy_extent = wgpu::Extent3d { width: target.0, height: target.1, depth_or_array_layers: 1 };
+                let src_copy = wgpu::TexelCopyTextureInfo {
+                    texture: &out,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 };
-                self.queue.submit([encoder.finish()]);
-                // 输出纹理按尺寸复用:代数未变 = 槽位仍绑同一张,逐帧
-                // 零重绑(compute 原地更新内容)
-                if gen == self.video_upscale_gen_seen && self.textures.contains_key(key) {
-                    return false;
+                // 多个视频槽位共享同一个 Upscaler：输出拷入各 key 专属纹理，
+                // 避免后续视频帧覆盖前一视频正在采样的输出纹理。
+                if let Some(slot) = self.textures.get(key) {
+                    if slot.size == [target.0, target.1] && slot.texture.usage().contains(wgpu::TextureUsages::COPY_DST) {
+                        encoder.copy_texture_to_texture(
+                            src_copy,
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &slot.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            copy_extent,
+                        );
+                        self.queue.submit([encoder.finish()]);
+                        return false;
+                    }
                 }
-                self.video_upscale_gen_seen = gen;
-                return self.set_frame_texture(key, out, target.0, target.1);
+                let dst_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(key),
+                    size: copy_extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                encoder.copy_texture_to_texture(
+                    src_copy,
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &dst_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    copy_extent,
+                );
+                self.queue.submit([encoder.finish()]);
+                return self.set_frame_texture(key, dst_tex, target.0, target.1);
             }
         }
         if let Some(slot) = self.textures.get(key) {
@@ -468,6 +498,14 @@ impl Renderer {
 
     pub fn texture(&self, key: &str) -> Option<&TextureSlot> {
         self.textures.get(key)
+    }
+
+    /// 移除指定键的纹理槽并回收字节记账（视频结束/重置时释放 GPU 槽位）。
+    pub fn remove_texture(&mut self, key: &str) {
+        if let Some(old) = self.textures.remove(key) {
+            self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
+            self.last_used.remove(key);
+        }
     }
 
     fn ensure_pipelines(&mut self, format: wgpu::TextureFormat) {
@@ -1039,6 +1077,7 @@ pub fn build_draws_filtered(
             additive: st.additive,
             dim,
             masked: el.layer != Layer::Video,
+            order: el.order,
             instance: inst,
         });
     }
@@ -1294,5 +1333,19 @@ mod tests {
         assert_eq!(draws.len(), 2);
         assert!(!draws[0].masked, "Video 层不应用 4:3 容器遮罩");
         assert!(draws[1].masked, "Background 层应用容器遮罩");
+        assert!(draws[0].order < draws[1].order, "声明顺序应保持递增");
+    }
+
+    #[test]
+    fn remove_texture_releases_slot_and_bytes() {
+        let mut renderer = test_renderer();
+        let before = renderer.texture_bytes();
+        let rgba = vec![255u8; 4 * 4 * 4];
+        assert!(renderer.write_frame("vid:0", 4, 4, &rgba));
+        assert!(renderer.texture("vid:0").is_some());
+        assert_eq!(renderer.texture_bytes(), before + 4 * 4 * 4);
+        renderer.remove_texture("vid:0");
+        assert!(renderer.texture("vid:0").is_none());
+        assert_eq!(renderer.texture_bytes(), before);
     }
 }
