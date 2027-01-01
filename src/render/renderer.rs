@@ -59,6 +59,8 @@ pub struct TextureSlot {
     pub texture: wgpu::Texture,
     pub bind_group: wgpu::BindGroup,
     pub size: [u32; 2],
+    /// 分辨率缩放系数（皮肤 `@2x` 贴图为 `2.0`，其余为 `1.0`；对齐 lazer `Texture.ScaleAdjust`）。
+    pub scale_adjust: f32,
     /// GPU 占用字节(w*h*4),LRU 记账用。
     pub bytes: usize,
 }
@@ -306,9 +308,18 @@ impl Renderer {
     }
 
     pub fn upload_texture(&mut self, key: &str, img: &RgbaImage) {
+        self.upload_texture_scaled(key, img, 1.0);
+    }
+
+    pub fn upload_texture_scaled(&mut self, key: &str, img: &RgbaImage, scale_adjust: f32) {
         if self.textures.contains_key(key) {
             return;
         }
+        let scale_adjust = if scale_adjust.is_finite() && scale_adjust > 0.0 {
+            scale_adjust
+        } else {
+            1.0
+        };
         // 预乘 alpha:RGB × A 写入纹理。透明像素 RGB=0,双线性插值
         // 不会把黑色混入可见边缘 —— 旋转/缩放精灵的黑边/黑块根因。
         let mut premult = img.clone();
@@ -348,7 +359,7 @@ impl Renderer {
         self.texture_bytes += bytes;
         self.textures.insert(
             key.to_string(),
-            TextureSlot { texture, bind_group, size: [w, h], bytes },
+            TextureSlot { texture, bind_group, size: [w, h], scale_adjust, bytes },
         );
     }
 
@@ -490,7 +501,13 @@ impl Renderer {
         });
         self.textures.insert(
             key.to_string(),
-            TextureSlot { texture, bind_group, size: [w, h], bytes: (w * h * 4) as usize },
+            TextureSlot {
+                texture,
+                bind_group,
+                size: [w, h],
+                scale_adjust: 1.0,
+                bytes: (w * h * 4) as usize,
+            },
         );
         replaced
     }
@@ -960,8 +977,8 @@ pub fn prefetch_textures_cancellable<F: FnMut() -> bool>(
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break;
         }
-        if let Some(img) = assets.get_with_skin(key, sb.use_skin_sprites) {
-            renderer.upload_texture(key, img);
+        if let Some((img, scale_adjust)) = assets.get_with_skin_scaled(key, sb.use_skin_sprites) {
+            renderer.upload_texture_scaled(key, img, scale_adjust);
             // 与 build_draws_filtered 同策略:无淘汰可能时 CPU 副本纯浪费
             if !renderer.gpu_budgeted() {
                 assets.discard(key);
@@ -1025,8 +1042,8 @@ pub fn build_draws_filtered(
         };
         let key = normalize_path(&logical);
         if renderer.texture(&key).is_none() {
-            if let Some(img) = assets.get_with_skin(&key, sb.use_skin_sprites) {
-                renderer.upload_texture(&key, img);
+            if let Some((img, scale_adjust)) = assets.get_with_skin_scaled(&key, sb.use_skin_sprites) {
+                renderer.upload_texture_scaled(&key, img, scale_adjust);
                 // 无预算限制时 GPU 永不淘汰,CPU 副本是纯双驻留,上传后
                 // 即弃;有预算时保留副本,LRU 淘汰后的回归从缓存重传,
                 // 避免整批同步重解码造成的单帧卡顿(CPU 侧另有
@@ -1047,9 +1064,11 @@ pub fn build_draws_filtered(
             ([320.0, 240.0], [tw as f32 * cover, th as f32 * cover], [0.5, 0.5], 0.0)
         } else {
             let adj_origin = el.origin.adjust(st.vec_scale_x, st.vec_scale_y, st.flip_h, st.flip_v);
+            let display_w = tw as f32 / slot.scale_adjust;
+            let display_h = th as f32 / slot.scale_adjust;
             (
                 [st.x, st.y],
-                [tw as f32 * draw_scale_x, th as f32 * draw_scale_y],
+                [display_w * draw_scale_x, display_h * draw_scale_y],
                 adj_origin.anchor(),
                 st.rotation,
             )
@@ -1347,5 +1366,91 @@ mod tests {
         renderer.remove_texture("vid:0");
         assert!(renderer.texture("vid:0").is_none());
         assert_eq!(renderer.texture_bytes(), before);
+    }
+
+    #[test]
+    fn use_skin_sprites_2x_applies_scale_adjust_and_prefers_hd() {
+        use crate::osb::parser::parse;
+
+        let dir = std::env::temp_dir().join(format!("osu_sb_skin_2x_test_{}", std::process::id()));
+        let skin_dir = dir.join("skin");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&skin_dir).unwrap();
+
+        let save = |path: &std::path::Path, w: u32, h: u32, rgb: [u8; 3]| {
+            RgbaImage::from_pixel(w, h, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
+                .save(path)
+                .unwrap();
+        };
+
+        let spr_1x = skin_dir.join("spr.png");
+        let spr_2x = skin_dir.join("spr@2x.png");
+        let onlyhd_2x = skin_dir.join("onlyhd@2x.png");
+        let preresolved_2x = skin_dir.join("preresolved@2x.png");
+        let anim0_2x = skin_dir.join("anim0@2x.png");
+        let anim1_2x = skin_dir.join("anim1@2x.png");
+        save(&spr_1x, 16, 16, [255, 0, 0]);
+        save(&spr_2x, 32, 32, [0, 255, 0]);
+        save(&onlyhd_2x, 40, 20, [0, 0, 255]);
+        save(&preresolved_2x, 64, 32, [255, 255, 0]);
+        save(&anim0_2x, 40, 40, [100, 0, 255]);
+        save(&anim1_2x, 40, 40, [0, 255, 255]);
+        save(&dir.join("local@2x.png"), 32, 32, [200, 200, 200]);
+
+        let mut skin_files = HashMap::new();
+        skin_files.insert("spr".to_string(), spr_1x);
+        skin_files.insert("spr@2x".to_string(), spr_2x);
+        skin_files.insert("onlyhd@2x".to_string(), onlyhd_2x);
+        skin_files.insert("preresolved".to_string(), preresolved_2x);
+        skin_files.insert("anim0@2x".to_string(), anim0_2x);
+        skin_files.insert("anim1@2x".to_string(), anim1_2x);
+
+        let sb_on = CompiledStoryboard::compile(
+            parse(
+                "[General]\nUseSkinSprites: 1\n[Events]\n\
+                 Sprite,Background,Centre,\"spr.png\",320,240\n F,0,0,1000,1\n\
+                 Sprite,Background,Centre,\"onlyhd.png\",320,240\n F,0,0,1000,1\n\
+                 Sprite,Background,Centre,\"preresolved.png\",320,240\n F,0,0,1000,1\n\
+                 Animation,Background,Centre,\"anim.png\",320,240,1,100,LoopForever\n F,0,0,1000,1\n",
+            )
+            .unwrap(),
+        );
+        let mut r_on = test_renderer();
+        let mut a_on = Assets::disk(&dir);
+        a_on.set_skin_files(skin_files.clone());
+        let draws_on = build_draws(&mut r_on, &mut a_on, &sb_on, 150.0, FailState::Pass);
+        assert_eq!(draws_on.len(), 4);
+        assert_eq!(r_on.texture("spr.png").unwrap().scale_adjust, 2.0);
+        assert_eq!(draws_on[0].instance.size, [16.0, 16.0]);
+        assert_eq!(draws_on[1].instance.size, [20.0, 10.0]);
+        assert_eq!(draws_on[2].instance.size, [32.0, 16.0]);
+        assert_eq!(draws_on[3].texture, "anim1.png");
+        assert_eq!(draws_on[3].instance.size, [20.0, 20.0]);
+
+        // Also verify prefetch_textures preserves scale_adjust.
+        let mut r_pre = test_renderer();
+        let mut a_pre = Assets::disk(&dir);
+        a_pre.set_skin_files(skin_files);
+        assert_eq!(prefetch_textures(&mut r_pre, &mut a_pre, &sb_on, None), 5);
+        assert_eq!(r_pre.texture("anim1.png").unwrap().scale_adjust, 2.0);
+        let draws_pre = build_draws(&mut r_pre, &mut a_pre, &sb_on, 150.0, FailState::Pass);
+        assert_eq!(draws_pre[3].instance.size, [20.0, 20.0]);
+
+        // Beatmap-local @2x texture with UseSkinSprites: 0 must stay at scale_adjust = 1.0.
+        let sb_off = CompiledStoryboard::compile(
+            parse(
+                "[General]\nUseSkinSprites: 0\n[Events]\n\
+                 Sprite,Background,Centre,\"local@2x.png\",320,240\n F,0,0,1000,1\n",
+            )
+            .unwrap(),
+        );
+        let mut r_off = test_renderer();
+        let mut a_off = Assets::disk(&dir);
+        let draws_off = build_draws(&mut r_off, &mut a_off, &sb_off, 100.0, FailState::Pass);
+        assert_eq!(draws_off.len(), 1);
+        assert_eq!(r_off.texture("local@2x.png").unwrap().scale_adjust, 1.0);
+        assert_eq!(draws_off[0].instance.size, [32.0, 32.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

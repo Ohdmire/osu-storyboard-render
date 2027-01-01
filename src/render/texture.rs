@@ -16,7 +16,7 @@ pub struct Assets {
     index: Option<HashMap<String, PathBuf>>,
     /// `UseSkinSprites`: lookup stem (no extension, lowercased) -> skin file.
     skin_files: HashMap<String, PathBuf>,
-    cache: HashMap<String, Option<RgbaImage>>,
+    cache: HashMap<String, Option<(RgbaImage, f32)>>,
     /// 已缓存解码图像的字节合计(仅 Some 项)。
     cache_bytes: usize,
     /// CPU 解码缓存预算(字节);超出后任意淘汰未命中项,下次重解码。
@@ -25,14 +25,14 @@ pub struct Assets {
     warned: HashSet<String>,
 }
 
-/// 把 storyboard 路径规范化为 `/` 分隔。
+/// 把 storyboard 路径规范化为 `/` 分隔（并折叠重复斜杠/双反斜杠，对齐 `LegacyDecoder.CleanFilename`）。
 pub fn normalize_path(p: &str) -> String {
-    p.trim().trim_matches('"').replace('\\', "/")
+    osu_parse::clean_filename(p)
 }
 
 /// 动画第 i 帧的路径：`sb/a.png` → `sb/a3.png`。
 pub fn frame_path(path: &str, index: usize) -> String {
-    let dir_end = path.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let dir_end = path.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
     match path[dir_end..].rfind('.') {
         Some(dot) => {
             let at = dir_end + dot;
@@ -40,6 +40,19 @@ pub fn frame_path(path: &str, index: usize) -> String {
         }
         None => format!("{}{}", path, index),
     }
+}
+
+fn strip_ext(lower: &str) -> &str {
+    match lower.rfind('.') {
+        Some(i) if !lower[i + 1..].contains('/') => &lower[..i],
+        _ => lower,
+    }
+}
+
+fn is_2x_path(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.to_ascii_lowercase().ends_with("@2x"))
 }
 
 impl Assets {
@@ -96,24 +109,26 @@ impl Assets {
     /// `UseSkinSprites`: skin files keyed like `LegacySkin` lookups
     /// (lowercased path without extension). Checked before the beatmap folder.
     pub fn set_skin_files(&mut self, files: HashMap<String, PathBuf>) {
-        self.skin_files = files;
+        self.skin_files = files
+            .into_iter()
+            .map(|(k, v)| (normalize_path(&k).to_lowercase(), v))
+            .collect();
         self.cache.clear();
         self.cache_bytes = 0;
     }
 
-    /// `UseSkinSprites`：若皮肤目录存在对应动画帧（`{stem}0`, `{stem}1`, ...），
+    /// `UseSkinSprites`：若皮肤目录存在对应动画帧（`{stem}0`, `{stem}1`, ... 或对应 `@2x`），
     /// 返回连续帧数（lazer `DrawableStoryboardAnimation.skinSourceChanged` 会忽略 `.osb` 帧数）。
     pub fn skin_animation_frame_count(&self, logical: &str) -> Option<usize> {
         if self.skin_files.is_empty() {
             return None;
         }
         let norm = normalize_path(logical).to_lowercase();
-        let stem = match norm.rfind('.') {
-            Some(i) if !norm[i + 1..].contains('/') => &norm[..i],
-            _ => norm.as_str(),
-        };
+        let stem = strip_ext(&norm).replace("@2x", "");
         let mut count = 0usize;
-        while self.skin_files.contains_key(&format!("{stem}{count}")) {
+        while self.skin_files.contains_key(&format!("{stem}{count}@2x"))
+            || self.skin_files.contains_key(&format!("{stem}{count}"))
+        {
             count += 1;
         }
         (count > 0).then_some(count)
@@ -128,19 +143,25 @@ impl Assets {
     }
 
     pub fn get_with_skin(&mut self, logical: &str, use_skin: bool) -> Option<&RgbaImage> {
+        self.get_with_skin_scaled(logical, use_skin).map(|(img, _)| img)
+    }
+
+    /// 同 [`Self::get_with_skin`]，同时返回纹理的 `scale_adjust`
+    /// （皮肤 `@2x` 贴图为 `2.0`，其余为 `1.0`）。
+    pub fn get_with_skin_scaled(&mut self, logical: &str, use_skin: bool) -> Option<(&RgbaImage, f32)> {
         let norm = normalize_path(logical);
         if !self.cache.contains_key(&norm) {
             let loaded = self.load(&norm, use_skin);
             if loaded.is_none() && self.warned.insert(norm.clone()) {
                 log::warn!("缺少贴图: {norm}");
             }
-            if let Some(img) = &loaded {
+            if let Some((img, _)) = &loaded {
                 self.cache_bytes += (img.width() * img.height() * 4) as usize;
             }
             self.cache.insert(norm.clone(), loaded);
             self.evict_over_budget(&norm);
         }
-        self.cache.get(&norm).and_then(|o| o.as_ref())
+        self.cache.get(&norm).and_then(|o| o.as_ref().map(|(img, s)| (img, *s)))
     }
 
     /// 丢弃一张已缓存的解码图(所有权释放):贴图上传 GPU 后 CPU 副本
@@ -152,7 +173,7 @@ impl Assets {
         let norm = normalize_path(logical);
         match self.cache.get_mut(&norm) {
             Some(slot) if slot.is_some() => {
-                let img = slot.take().expect("is_some 已确认");
+                let (img, _) = slot.take().expect("is_some 已确认");
                 self.cache_bytes -= (img.width() * img.height() * 4) as usize;
                 // 整条目移除(不能停留成 None——那会被当成缺失标记)
                 self.cache.remove(&norm);
@@ -179,22 +200,22 @@ impl Assets {
             if self.cache_bytes <= target {
                 break;
             }
-            if let Some(Some(img)) = self.cache.remove(&key) {
+            if let Some(Some((img, _))) = self.cache.remove(&key) {
                 self.cache_bytes -= (img.width() * img.height() * 4) as usize;
             }
         }
     }
 
-    fn load(&mut self, norm: &str, use_skin: bool) -> Option<RgbaImage> {
+    fn load(&mut self, norm: &str, use_skin: bool) -> Option<(RgbaImage, f32)> {
         if !self.memory.is_empty() {
             let lower = norm.to_lowercase();
             if let Some(img) = self.memory.get(&lower) {
-                return Some(img.clone());
+                return Some((img.clone(), 1.0));
             }
             // 无扩展名时补常见扩展（osu! 稳定版行为）
             for ext in [".png", ".jpg", ".jpeg"] {
                 if let Some(img) = self.memory.get(&format!("{lower}{ext}")) {
-                    return Some(img.clone());
+                    return Some((img.clone(), 1.0));
                 }
             }
             return None;
@@ -202,13 +223,16 @@ impl Assets {
 
         if use_skin && !self.skin_files.is_empty() {
             let lower = norm.to_lowercase();
-            let stem = match lower.rfind('.') {
-                Some(i) if !lower[i + 1..].contains('/') => &lower[..i],
-                _ => lower.as_str(),
-            };
-            if let Some(path) = self.skin_files.get(stem) {
+            let base = strip_ext(&lower).replace("@2x", "");
+            if let Some(path) = self.skin_files.get(&format!("{base}@2x")) {
                 if let Some(img) = decode(path) {
-                    return Some(img);
+                    return Some((img, 2.0));
+                }
+            }
+            if let Some(path) = self.skin_files.get(&base) {
+                if let Some(img) = decode(path) {
+                    let scale = if is_2x_path(path) { 2.0 } else { 1.0 };
+                    return Some((img, scale));
                 }
             }
         }
@@ -228,7 +252,9 @@ impl Assets {
             for prefix in ["", "sb/"] {
                 for v in &lower {
                     if let Some(bytes) = resolve(&format!("{prefix}{v}")) {
-                        return image::load_from_memory(&bytes).ok().map(|d| d.to_rgba8());
+                        return image::load_from_memory(&bytes)
+                            .ok()
+                            .map(|d| (d.to_rgba8(), 1.0));
                     }
                 }
             }
@@ -241,7 +267,7 @@ impl Assets {
             for v in &variants {
                 let cand = root.join(format!("{prefix}{v}"));
                 if cand.is_file() {
-                    return decode(&cand);
+                    return decode(&cand).map(|img| (img, 1.0));
                 }
             }
         }
@@ -254,7 +280,7 @@ impl Assets {
         for prefix in ["", "sb/"] {
             for v in &variants {
                 if let Some(p) = self.index.as_ref().unwrap().get(&format!("{prefix}{}", v.to_lowercase())) {
-                    return decode(p);
+                    return decode(p).map(|img| (img, 1.0));
                 }
             }
         }
@@ -290,12 +316,40 @@ mod tests {
         assert_eq!(frame_path("sb/a.png", 3), "sb/a3.png");
         assert_eq!(frame_path("anim.jpg", 12), "anim12.jpg");
         assert_eq!(frame_path("noext", 2), "noext2");
+        assert_eq!(frame_path("sb.v1\\a", 0), "sb.v1\\a0");
     }
 
     #[test]
     fn normalize() {
         assert_eq!(normalize_path("sb\\a.png"), "sb/a.png");
+        assert_eq!(normalize_path("sb\\\\flash.png"), "sb/flash.png");
+        assert_eq!(normalize_path("\"sb\\\\\\\\a.png\""), "sb/a.png");
+        assert_eq!(normalize_path("sb//a.png"), "sb/a.png");
         assert_eq!(normalize_path(" \"a,b.png\" "), "a,b.png");
+    }
+
+    #[test]
+    fn double_backslash_resolves_in_resolver_and_disk_index() {
+        let dir = std::env::temp_dir().join(format!("osu_sb_norm_test_{}", std::process::id()));
+        let sub = dir.join("SB");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).unwrap();
+        let img = RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]));
+        img.save(sub.join("X.PNG")).unwrap();
+
+        let mut disk = Assets::disk(&dir);
+        assert!(disk.get("sb\\\\x.png").is_some(), "双反斜杠经磁盘索引大小写不敏感命中");
+
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        let mut table = HashMap::new();
+        table.insert("sb/x.png".to_string(), buf);
+        let mut res = Assets::resolver(Box::new(move |logical| table.get(logical).cloned()));
+        assert!(res.get("SB\\\\X.PNG").is_some(), "双反斜杠经 resolver 单斜杠键命中");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回调素材:变体匹配(小写、sb/ 前缀、无扩展名补全)与磁盘路径同规则。
