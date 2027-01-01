@@ -57,4 +57,6 @@ src/
 - 测试：`cargo test` — **19/19 passed**。
 - 依赖：`wgpu 31`、`image 0.25`、`osu-parse`；`cli` feature 启用 `winit 0.30`、`env_logger`、`zip`；`upscale` feature 启用 `anime4k-wgpu`。
 
-MIT
+## 许可
+
+[MIT](LICENSE)
